@@ -57,6 +57,17 @@ Clipboard in both directions, send-key combinations, screenshots. Consoles on
 remote hosts are tunnelled over SSH for you. Detach it into its own window with
 F11 for fullscreen.
 
+**Looking Glass console** is integrated rather than being a loose command in a
+menu. Its setup dashboard checks the selected VM's IVSHMEM, SPICE input,
+shared-memory access, native Linux client, and Windows IDD/input devices. It can
+configure the powered-off VM, install an official matching IDD package through
+qemu-guest-agent, make the IDD Windows' primary/only display, and restore the
+normal VM display for recovery. It also reads the IDD rate and can match it to
+the host monitor holding VMManager. The actual native Looking Glass client can be
+embedded in the Console tab on X11/XWayland or popped out unchanged. Each VM
+gets its own shared-memory name and client profile, so running two does not mix
+their pixels or input.
+
 Clicking the display hands the **whole keyboard to the guest** - Alt+Tab, Super
 and this app's own shortcuts included - until you press the release combination
 (Ctrl+Alt by default, Settings changes it). On X11 that is every key without
@@ -68,8 +79,9 @@ Mutter and Sway all offer it, but Qt's Wayland plugin does not implement the
 request, so the console never gets to ask. The hint line under the display
 says which of the two you have. If you want the missing keys, Settings has
 **"Capture Super and Alt+Tab as well"**, which starts the app under XWayland,
-where the grab is granted - at the cost of native Wayland output for the rest
-of the app, which is why it is not the default.
+where the grab is granted. That compatibility mode is the default because a
+VM console should not leak host shortcuts; you can turn it off if native
+Wayland fractional scaling matters more for your setup.
 
 **Display setup** tells you why a console is slower than it should be. A
 VGA-class display device has no accelerated driver to install, so the guest
@@ -512,6 +524,7 @@ All optional, and all degrade quietly if missing:
 | For | Install |
 |---|---|
 | SPICE consoles | `python-gobject` and spice-glib |
+| Looking Glass console | `looking-glass-client`; matching Windows IDD installer |
 | Installing from ISO or URL, cloning | `virt-install`, `virt-clone` |
 | Compacting and converting disks | `qemu-img` |
 | cloud-init seed images | `xorrisofs` |

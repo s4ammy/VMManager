@@ -13,7 +13,7 @@ from .base import (  # noqa: F401
     _field_label,
     _title,
 )
-from .console import VncPasswordDialog  # noqa: F401
+from .console import LookingGlassSetupDialog, VncPasswordDialog  # noqa: F401
 from .hardware import AttachDiskDialog, AttachNicDialog, ChoiceDialog, DisplayFixDialog, GrowDiskDialog, GuestFeaturesDialog, HostDeviceDialog, MdevDialog, MoveDiskDialog, PassthroughDialog, ShareFolderDialog, SingleGpuDialog, TuningDialog, _tuning_cpu_limits, VirtioIsoDialog, WindowsToolingDialog  # noqa: F401
 from .machine import CompareDialog, CatalogDialog, CloneDetailsDialog, CloneDialog, ConnectionDialog, OsIconDialog, DeleteVmDialog, MigrateDialog, ModesDialog, ScheduleDialog, StartCheckDialog, UsbRulesDialog, WakeScheduleDialog  # noqa: F401
 from .network import NetworkDetailsDialog, NetworkDialog, NwFiltersDialog  # noqa: F401
@@ -55,6 +55,7 @@ __all__ = [
     "ShareFolderDialog",
     "SnapshotDialog",
     "VirtioIsoDialog",
+    "LookingGlassSetupDialog",
     "VncPasswordDialog",
     "VolumeDialog",
     "VolumePickerDialog",

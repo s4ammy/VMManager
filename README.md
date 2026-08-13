@@ -69,6 +69,11 @@ changed, and restore it if you want it back.
   blocks - and restore of a whole chain back into a bootable machine.
 - **Config history.** Every definition change kept, shown as a diff, restorable.
 - **A window per machine**, so you can work on several at once.
+- **Looking Glass as a first-class console.** VMManager checks and configures
+  per-VM IVSHMEM and SPICE input, writes isolated native-client profiles,
+  installs a matching official Windows IDD through qemu-guest-agent, and opens
+  the actual Looking Glass client either inside the Console tab (X11/XWayland)
+  or in its own native window.
 - **Themes.** Colours, corner radii and fonts in a file you can edit in the app.
 - **Guest features** people normally paste into raw XML: Hyper-V
   enlightenments, KVM hiding, Looking Glass, evdev passthrough, secure boot.

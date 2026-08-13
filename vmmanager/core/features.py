@@ -161,7 +161,17 @@ def svc_get_features(uuid: str) -> GuestFeatures:
                         spinlocks = 0
         vmport = root.find("features/vmport")
         loader = root.find("os/loader")
-        shmem = root.find("devices/shmem")
+        # VMManager's high-refresh console has its own IVSHMEM device.  The
+        # Looking Glass setting must never accidentally report or remove that
+        # relay merely because it appears first in the domain XML.
+        shmem = next(
+            (
+                node for node in root.findall("devices/shmem")
+                if (node.get("name") or "") == "looking-glass"
+                or (node.get("name") or "").startswith("looking-glass-")
+            ),
+            None,
+        )
         shmem_mb = 0
         if shmem is not None:
             size = shmem.find("size")
@@ -260,11 +270,19 @@ def svc_set_features(uuid: str, wanted: GuestFeatures,
             devices = ET.SubElement(root, "devices")
 
         # -- Looking Glass frame relay
-        for existing in devices.findall("shmem"):
-            if existing.get("name") == "looking-glass":
+        looking_glass_name = ""
+        for existing in list(devices.findall("shmem")):
+            name = existing.get("name") or ""
+            if name == "looking-glass" or name.startswith("looking-glass-"):
+                looking_glass_name = looking_glass_name or name
                 devices.remove(existing)
         if wanted.shmem_mb > 0:
-            shmem = ET.SubElement(devices, "shmem", {"name": "looking-glass"})
+            compact = "".join(ch for ch in uuid.lower() if ch in "0123456789abcdef")
+            shmem = ET.SubElement(
+                devices,
+                "shmem",
+                {"name": looking_glass_name or f"looking-glass-{compact[:16]}"},
+            )
             ET.SubElement(shmem, "model", {"type": "ivshmem-plain"})
             size = ET.SubElement(shmem, "size", {"unit": "M"})
             size.text = str(wanted.shmem_mb)
@@ -310,9 +328,10 @@ def looking_glass_hint(shmem_mb: int, guest: str = "win11") -> str:
     if shmem_mb <= 0:
         return ""
     return (
-        "/dev/shm/looking-glass has to exist and be writable by the user QEMU "
-        "runs as, or the machine will not start. The guest also needs the "
-        "Looking Glass host application installed."
+        "Looking Glass hardware is enabled. Finish it from Console → ⋯ → "
+        "Looking Glass → Setup and readiness: VMManager can configure persistent "
+        "shared-memory access, find the Linux client and install the matching "
+        "official IDD package in a running Windows guest."
     )
 
 

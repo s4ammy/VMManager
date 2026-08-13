@@ -51,6 +51,10 @@ class ConsoleMixin:
     """Mixed into DetailPage; expects its attributes."""
 
     _display_health = None  # last read of what the definition does for us
+    _relay_config = None  # persistent Smooth Console definition
+    _looking_glass_info = None  # official Looking Glass hardware/live endpoint
+    _looking_glass_guest = None
+    _looking_glass_dialog = None
     _hint_base = ""  # the hint without the display note, so it can be recomposed
 
     def _build_console(self) -> QWidget:
@@ -71,10 +75,17 @@ class ConsoleMixin:
         self.spice.grab_changed.connect(self._grab_changed)
         self.spice.usb_changed.connect(self._on_usb_changed)
         self.spice.monitors_changed.connect(self._monitors_changed)
+        self.ivshmem = IvshmemClient()
+        self.ivshmem.state_changed.connect(self._console_state_changed)
+        self.ivshmem.metrics_changed.connect(self._relay_metrics_changed)
+        self.looking_glass = LookingGlassViewer()
+        self.looking_glass.state_changed.connect(self._console_state_changed)
         self.console_stack = QStackedWidget()
         self.console_stack.setMinimumHeight(300)
         self.console_stack.addWidget(self.vnc)
         self.console_stack.addWidget(self.spice)
+        self.console_stack.addWidget(self.ivshmem)
+        self.console_stack.addWidget(self.looking_glass)
         box.addWidget(self.console_stack, 1)
         # files dropped on the console are sent into the guest via the agent
         self.console_stack.setAcceptDrops(True)
@@ -120,6 +131,14 @@ class ConsoleMixin:
         paste_btn.setProperty("class", "GhostButton")
         paste_btn.clicked.connect(lambda: self._paste_menu(paste_btn))
         row.addWidget(paste_btn)
+        self.looking_glass_popout = QPushButton("Pop out LG ⧉")
+        self.looking_glass_popout.setProperty("class", "GhostButton")
+        self.looking_glass_popout.setToolTip(
+            "Open the actual Looking Glass client in its own native window"
+        )
+        self.looking_glass_popout.clicked.connect(self._popout_looking_glass)
+        self.looking_glass_popout.hide()
+        row.addWidget(self.looking_glass_popout)
         detach_btn = QPushButton("Detach ⧉")
         detach_btn.setProperty("class", "GhostButton")
         detach_btn.setToolTip("Console in its own window - F11 for fullscreen")
@@ -195,6 +214,8 @@ class ConsoleMixin:
         menu = QMenu(self)
         menu.addAction("Reconnect", lambda: self._connect_console(forced=True))
         menu.addAction("Display setup…", self._display_setup)
+        self._add_looking_glass_menu(menu)
+        self._add_smooth_console_menu(menu)
         client = self._active_client()
         if client is not None and getattr(client, "grab", None) is not None:
             if client.grab.held:
@@ -208,6 +229,390 @@ class ConsoleMixin:
             lambda: self.uuid and open_external(self.uuid, "viewer"),
         )
         menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _add_looking_glass_menu(self, menu: QMenu) -> None:
+        lg = QMenu("Looking Glass", menu)
+        menu.addMenu(lg)
+        info = self._looking_glass_info
+        client = find_looking_glass_client()
+        if info is None:
+            status_text = "status not checked"
+        elif not info.configured:
+            status_text = "not configured"
+        elif info.running and not looking_glass_path_writable(info):
+            status_text = "configured · memory permission needed"
+        elif info.running:
+            status_text = "ready" if client else "configured · client missing"
+        else:
+            status_text = "configured · starts with the VM"
+        status = lg.addAction(status_text)
+        status.setEnabled(False)
+        lg.addSeparator()
+        embedded = lg.addAction("Open inside VMManager", self._open_looking_glass)
+        embedded.setEnabled(bool(info and info.running and info.configured and client))
+        popout = lg.addAction("Pop out native client", self._popout_looking_glass)
+        popout.setEnabled(bool(info and info.running and info.configured and client))
+        lg.addAction("Setup and readiness…", self._show_looking_glass_setup)
+        if info and info.running and info.path and not looking_glass_path_writable(info):
+            lg.addAction("Fix shared-memory access", self._fix_looking_glass_access)
+        if info and info.configured and self._snap and self._snap.state == "shutoff":
+            lg.addSeparator()
+            lg.addAction("Remove Looking Glass hardware", self._remove_looking_glass)
+
+    def _add_smooth_console_menu(self, menu: QMenu) -> None:
+        smooth = QMenu("Smooth Console", menu)
+        menu.addMenu(smooth)
+        configured = self._relay_config
+        if configured is not None:
+            status = smooth.addAction(
+                f"Enabled · {configured.size // (1024 * 1024)} MiB"
+            )
+            status.setEnabled(False)
+            smooth.addSeparator()
+
+        stopped = self._snap is not None and self._snap.state == "shutoff"
+        local = not is_remote_uri(current_uri())
+        sizes = smooth.addMenu("Enable / resize")
+        for size, label in (
+            (64, "64 MiB · up to 1440p"),
+            (128, "128 MiB · up to 4K (recommended)"),
+            (256, "256 MiB · future / multi-head"),
+        ):
+            action = sizes.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(
+                configured is not None
+                and configured.size == size * 1024 * 1024
+            )
+            action.setEnabled(stopped and local)
+            action.triggered.connect(
+                lambda _checked=False, amount=size: self._set_smooth_console(
+                    True, amount
+                )
+            )
+        remove = smooth.addAction("Remove from this machine")
+        remove.setEnabled(stopped and local and configured is not None)
+        remove.triggered.connect(
+            lambda: self._set_smooth_console(False, 128)
+        )
+        if not local:
+            note = smooth.addAction("local libvirt connection required")
+            note.setEnabled(False)
+        elif not stopped:
+            note = smooth.addAction("shut the machine down to change hardware")
+            note.setEnabled(False)
+        guest = smooth.addAction(
+            "Windows guest package is also required"
+        )
+        guest.setEnabled(False)
+
+    def _set_smooth_console(self, enabled: bool, size_mb: int) -> None:
+        if not self.uuid:
+            return
+        uuid = self.uuid
+        self.console_hint.setText("updating Smooth Console hardware…")
+
+        def work():
+            message = svc_set_display_relay(uuid, enabled, size_mb)
+            return message, svc_display_relay_config(uuid)
+
+        def done(result) -> None:
+            if self.uuid != uuid:
+                return
+            message, self._relay_config = result
+            self.console_hint.setText(message)
+
+        run_task(
+            work,
+            done=done,
+            failed=lambda m: ErrorDialog(
+                self, "Smooth Console setup failed", m
+            ).exec(),
+        )
+
+    def _load_smooth_console_config(self) -> None:
+        if not self.uuid:
+            self._relay_config = None
+            return
+        uuid = self.uuid
+
+        def done(config) -> None:
+            if self.uuid == uuid:
+                self._relay_config = config
+
+        run_task(lambda: svc_display_relay_config(uuid), done=done)
+
+    def _show_looking_glass_setup(self) -> None:
+        if not self.uuid:
+            return
+        uuid = self.uuid
+        self.console_hint.setText("checking Looking Glass readiness…")
+
+        def work():
+            info = svc_looking_glass_info(uuid)
+            guest = svc_looking_glass_guest_info(uuid) if info.running else None
+            return info, guest
+
+        def show(result) -> None:
+            if self.uuid != uuid:
+                return
+            self._looking_glass_info, self._looking_glass_guest = result
+            info, guest = result
+            dialog = LookingGlassSetupDialog(
+                self,
+                self._snap.name if self._snap else "machine",
+                info,
+                guest,
+                find_looking_glass_client(),
+                looking_glass_path_writable(info),
+                bool(self._snap and self._snap.state == "shutoff"),
+                not is_remote_uri(current_uri()),
+                self.screen().refreshRate() if self.screen() is not None else 0.0,
+            )
+            self._looking_glass_dialog = dialog
+            dialog.hardware_requested.connect(
+                lambda amount: self._configure_looking_glass(amount, dialog)
+            )
+            dialog.client_requested.connect(
+                lambda: self._choose_looking_glass_client(dialog)
+            )
+            dialog.guest_requested.connect(
+                lambda: self._install_looking_glass_guest(dialog)
+            )
+            dialog.access_requested.connect(self._fix_looking_glass_access)
+            dialog.primary_requested.connect(
+                lambda primary: self._set_looking_glass_primary(primary, dialog)
+            )
+            dialog.refresh_rate_requested.connect(
+                lambda rate: self._set_looking_glass_refresh(rate, dialog)
+            )
+            dialog.refresh_requested.connect(
+                lambda: (dialog.accept(), self._show_looking_glass_setup())
+            )
+            dialog.finished.connect(
+                lambda _code: setattr(self, "_looking_glass_dialog", None)
+            )
+            dialog.open()
+            self._set_hint("Looking Glass readiness checked")
+
+        run_task(
+            work,
+            done=show,
+            failed=lambda m: ErrorDialog(
+                self, "Looking Glass check failed", m
+            ).exec(),
+        )
+
+    def _configure_looking_glass(self, size_mb: int, dialog=None) -> None:
+        if not self.uuid:
+            return
+        uuid = self.uuid
+        if dialog is not None:
+            dialog.setEnabled(False)
+        self.console_hint.setText("configuring Looking Glass hardware…")
+
+        def done(message: str) -> None:
+            if dialog is not None:
+                dialog.accept()
+            if self.uuid != uuid:
+                return
+            self.console_hint.setText(message)
+            run_task(
+                lambda: svc_looking_glass_info(uuid),
+                done=lambda info: setattr(self, "_looking_glass_info", info),
+            )
+
+        run_task(
+            lambda: svc_set_looking_glass(uuid, True, size_mb, ensure_spice=True),
+            done=done,
+            failed=lambda m: (
+                dialog.setEnabled(True) if dialog is not None else None,
+                ErrorDialog(self, "Looking Glass setup failed", m).exec(),
+            ),
+        )
+
+    def _remove_looking_glass(self) -> None:
+        info = self._looking_glass_info
+        if not self.uuid or info is None:
+            return
+        if ConfirmDialog(
+            self,
+            "Remove Looking Glass hardware",
+            "This removes only this machine's Looking Glass shared-memory "
+            "device. Its normal VNC/SPICE display and the Windows installation "
+            "are kept.",
+            "Remove",
+        ).exec() != QDialog.DialogCode.Accepted:
+            return
+        uuid = self.uuid
+
+        def work() -> str:
+            message = svc_set_looking_glass(uuid, False, 128)
+            # A permission helper pre-creates this exact mmap at boot. Remove
+            # it with the hardware so a disabled VM cannot leave a stale file.
+            try:
+                svc_remove_looking_glass_access(uuid, info.name)
+            except RuntimeError as exc:
+                return f"{message}; access-rule cleanup needs attention: {exc}"
+            return message
+
+        run_task(
+            work,
+            done=lambda message: (
+                setattr(self, "_looking_glass_info", None),
+                self.console_hint.setText(message),
+            ),
+            failed=lambda m: ErrorDialog(self, "Could not remove it", m).exec(),
+        )
+
+    def _choose_looking_glass_client(self, dialog=None) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose looking-glass-client",
+            find_looking_glass_client() or str(Path.home() / ".local/bin"),
+        )
+        if not path:
+            return
+        import os
+
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            ErrorDialog(
+                self, "Not executable", "Choose the looking-glass-client binary."
+            ).exec()
+            return
+        save_looking_glass_client_path(path)
+        self.console_hint.setText(f"Looking Glass client: {path}")
+        if dialog is not None:
+            dialog.accept()
+            self._show_looking_glass_setup()
+
+    def _install_looking_glass_guest(self, dialog=None) -> None:
+        if not self.uuid:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Official Looking Glass IDD installer",
+            str(Path.home() / "Downloads"),
+            "Windows installer (*.exe)",
+        )
+        if not path:
+            return
+        uuid = self.uuid
+        if dialog is not None:
+            dialog.setEnabled(False)
+        self.console_hint.setText("uploading and installing Looking Glass IDD…")
+
+        def done(message: str) -> None:
+            if dialog is not None:
+                dialog.accept()
+            self.console_hint.setText(message)
+
+        run_task(
+            lambda: svc_install_looking_glass_idd(uuid, path, True),
+            done=done,
+            failed=lambda m: (
+                dialog.setEnabled(True) if dialog is not None else None,
+                ErrorDialog(self, "IDD installation failed", m).exec(),
+            ),
+        )
+
+    def _fix_looking_glass_access(self) -> None:
+        if not self.uuid:
+            return
+        uuid = self.uuid
+        self.console_hint.setText("requesting access to Looking Glass memory…")
+        run_task(
+            lambda: svc_fix_looking_glass_access(uuid),
+            done=lambda message: (
+                self.console_hint.setText(message),
+                self._show_looking_glass_setup()
+                if self._looking_glass_dialog is not None else None,
+            ),
+            failed=lambda m: ErrorDialog(self, "Access change failed", m).exec(),
+        )
+
+    def _set_looking_glass_primary(self, primary: bool, dialog=None) -> None:
+        if not self.uuid:
+            return
+        if primary and ConfirmDialog(
+            self,
+            "Use the Looking Glass display only",
+            "Windows will disable its normal VirtIO display and make the "
+            "Looking Glass IDD desktop primary. Use Restore normal VM display "
+            "here if the IDD ever needs recovery.",
+            "Switch display",
+        ).exec() != QDialog.DialogCode.Accepted:
+            return
+        uuid = self.uuid
+        if dialog is not None:
+            dialog.setEnabled(False)
+        self.console_hint.setText("switching the Windows console display…")
+
+        def done(message: str) -> None:
+            if dialog is not None:
+                dialog.setEnabled(True)
+            self.console_hint.setText(message)
+
+        run_task(
+            lambda: svc_set_looking_glass_primary(uuid, primary),
+            done=done,
+            failed=lambda m: (
+                dialog.setEnabled(True) if dialog is not None else None,
+                ErrorDialog(self, "Display switch failed", m).exec(),
+            ),
+        )
+
+    def _set_looking_glass_refresh(self, refresh_hz: float, dialog=None) -> None:
+        if not self.uuid:
+            return
+        uuid = self.uuid
+        if dialog is not None:
+            dialog.setEnabled(False)
+        self.console_hint.setText("matching the Looking Glass refresh rate…")
+
+        def done(message: str) -> None:
+            if dialog is not None:
+                dialog.setEnabled(True)
+            self.console_hint.setText(message)
+
+        run_task(
+            lambda: svc_set_looking_glass_refresh(uuid, refresh_hz),
+            done=done,
+            failed=lambda m: (
+                dialog.setEnabled(True) if dialog is not None else None,
+                ErrorDialog(self, "Refresh-rate change failed", m).exec(),
+            ),
+        )
+
+    def _open_looking_glass(self) -> None:
+        info = self._looking_glass_info
+        if not self.uuid or info is None:
+            return
+        if not looking_glass_path_writable(info):
+            self._show_looking_glass_setup()
+            return
+        self.looking_glass.configure(
+            self.uuid,
+            self._snap.name if self._snap else "machine",
+            info,
+        )
+        self.console_stack.setCurrentWidget(self.looking_glass)
+        self.looking_glass.open_embedded()
+
+    def _popout_looking_glass(self) -> None:
+        info = self._looking_glass_info
+        if not self.uuid or info is None:
+            self._show_looking_glass_setup()
+            return
+        if not looking_glass_path_writable(info):
+            self._show_looking_glass_setup()
+            return
+        self.looking_glass.configure(
+            self.uuid,
+            self._snap.name if self._snap else "machine",
+            info,
+        )
+        self.looking_glass.pop_out()
 
     def _add_usb_menu(self, menu: QMenu) -> None:
         """Send a host USB device to the guest for as long as it is plugged in.
@@ -255,6 +660,18 @@ class ConsoleMixin:
         self._set_hint(self._connected_hint())
 
     def _active_client(self):
+        current = self.console_stack.currentWidget()
+        if current is self.looking_glass:
+            # The native client owns input itself; VMManager must not try to
+            # send duplicate keys through its SPICE fallback.
+            return None
+        if current is not None and getattr(current, "active", False):
+            return current
+        if self.ivshmem.active:
+            return self.ivshmem
+        return self._input_client()
+
+    def _input_client(self):
         if self.spice.active:
             return self.spice
         if self.vnc.active:
@@ -292,6 +709,9 @@ class ConsoleMixin:
         client.setFocus()
 
     def _close_console(self) -> None:
+        self.looking_glass.close_connection()
+        self.ivshmem.set_input_delegate(None)
+        self.ivshmem.close_connection()
         self.vnc.close_connection()
         self.spice.close_connection()
         if self._tunnel is not None:
@@ -343,6 +763,9 @@ class ConsoleMixin:
         menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
     def _send_combo(self, combo: str) -> None:
+        if self.ivshmem.active and combo in _COMBO_SCANCODES:
+            self.ivshmem.send_scancodes(_COMBO_SCANCODES[combo])
+            return
         if self.vnc.active and combo in _COMBO_KEYSYMS:
             self.vnc.send_combo(_COMBO_KEYSYMS[combo])
             return
@@ -372,15 +795,37 @@ class ConsoleMixin:
             # effect on the next start anyway.
             self._display_health = None
             self._set_hint("machine is not running")
+            self.looking_glass_popout.hide()
+            if self.uuid:
+                run_task(
+                    lambda: svc_looking_glass_info(self.uuid),
+                    done=lambda info: setattr(self, "_looking_glass_info", info),
+                )
+            self._load_smooth_console_config()
             self._check_display_health()
             return
         uuid = self.uuid
 
-        def apply(graphics: list[GraphicsInfo]) -> None:
+        def apply(endpoints) -> None:
             if self.uuid != uuid or self.tabs.currentIndex() != self.TAB_CONSOLE:
                 return
+            relay, graphics, self._relay_config, lg_info = endpoints
+            self._looking_glass_info = lg_info
+            self.looking_glass_popout.setVisible(
+                lg_info.running and lg_info.configured
+            )
+            if is_remote_uri(current_uri()):
+                relay = None  # the mmap lives on the remote QEMU host
             display = pick_display(graphics, SPICE_AVAILABLE)
-            if display is None:
+            local = not is_remote_uri(current_uri())
+            lg_ready = bool(
+                local
+                and lg_info.running
+                and lg_info.configured
+                and looking_glass_path_writable(lg_info)
+                and find_looking_glass_client()
+            )
+            if display is None and relay is None and not lg_ready:
                 types = ", ".join(g.type for g in graphics) or "none"
                 self.console_hint.setText(
                     f"no connectable display on this machine (has: {types})"
@@ -388,23 +833,50 @@ class ConsoleMixin:
                 self._offer_fix("add-vnc", "Add VNC display")
                 return
             self._vnc_target = display
-            if display.type == "vnc" and display.has_password and not self._vnc_password:
+            if display is not None and display.type == "vnc" and (
+                display.has_password and not self._vnc_password
+            ):
                 self._vnc_ask_password()
                 return
-            self._open_display(display)
+            input_client = None
+            if display is not None:
+                input_client = self._open_display(
+                    display, show=not lg_ready and relay is None
+                )
+            if lg_ready:
+                self.looking_glass.configure(
+                    uuid,
+                    self._snap.name if self._snap else "machine",
+                    lg_info,
+                )
+                self.console_stack.setCurrentWidget(self.looking_glass)
+                self.looking_glass.open_embedded()
+            elif relay is not None:
+                self.ivshmem.set_input_delegate(input_client)
+                self.console_stack.setCurrentWidget(self.ivshmem)
+                self.ivshmem.open_path(relay.path)
+                self.ivshmem.set_control_endpoint(
+                    relay.control_path, uuid, relay.control_name
+                )
 
         run_task(
-            lambda: svc_graphics_info(uuid),
+            lambda: (
+                svc_display_relay_info(uuid),
+                svc_graphics_info(uuid),
+                svc_display_relay_config(uuid),
+                svc_looking_glass_info(uuid),
+            ),
             done=apply,
             failed=lambda m: self.console_hint.setText(f"console unavailable: {m}"),
         )
 
-    def _open_display(self, display: GraphicsInfo) -> None:
+    def _open_display(self, display: GraphicsInfo, show: bool = True):
         client = self.spice if display.type == "spice" else self.vnc
-        self.console_stack.setCurrentWidget(client)
+        if show:
+            self.console_stack.setCurrentWidget(client)
         if display.type == "vnc" and display.socket:
             self.vnc.open_unix(display.socket, self._vnc_password)
-            return
+            return client
         ssh = ssh_target_of(current_uri())
         if ssh is None:
             from ..settings import console_tls
@@ -415,7 +887,7 @@ class ConsoleMixin:
             ):
                 tls_port = display.tls_port
             self._open_client(client, display.host, display.port, tls_port)
-            return
+            return client
         # remote host: the display listens on its loopback - tunnel to it.
         # The tunnel itself is the encryption, so the plain port is used
         # when there is one; a TLS-only display tunnels its TLS port.
@@ -436,6 +908,7 @@ class ConsoleMixin:
             lambda m: self.console_hint.setText(f"tunnel failed: {m}")
         )
         tunnel.start()
+        return client
 
     def _open_client(self, client, host: str, port: int,
                      tls_port: int = -1) -> None:
@@ -460,7 +933,25 @@ class ConsoleMixin:
         """The line under an idle, connected console."""
         from ...console.grab import grab_on_click, release_combo_name
 
-        proto = "spice" if self._active_client() is self.spice else "vnc"
+        active = self._active_client()
+        if active is self.ivshmem:
+            rate = self.ivshmem.header.refresh_rate if self.ivshmem.header else 0
+            via = self._input_client()
+            recovery = (
+                "spice" if via is self.spice
+                else "vnc" if via is self.vnc
+                else "none"
+            )
+            control = (
+                "virtio-serial" if self.ivshmem.input_connected
+                else "connecting"
+            )
+            proto = (
+                f"shared memory {rate:g} Hz · input {control}"
+                f" · {recovery} recovery"
+            )
+        else:
+            proto = "spice" if active is self.spice else "vnc"
         tunneled = " · ssh tunnel" if self._tunnel is not None else ""
         how = (
             f"click the display to send every key to the guest, "
@@ -470,9 +961,44 @@ class ConsoleMixin:
         )
         return f"interactive {proto}{tunneled} · {how}"
 
+    def _relay_metrics_changed(self, metrics) -> None:
+        if self.console_stack.currentWidget() is not self.ivshmem:
+            return
+        control = "VHF/serial" if self.ivshmem.input_connected else "connecting"
+        stale = f" · stale {metrics.stale_ms} ms" if metrics.stale_ms >= 250 else ""
+        self._set_hint(
+            f"Smooth Console · target {metrics.target_fps:g} Hz"
+            f" · acquired {metrics.acquired_fps:.0f} fps"
+            f" · shown {metrics.displayed_fps:.0f} fps"
+            f" · skipped {metrics.host_skipped}"
+            f" · guest drops {metrics.guest_dropped}"
+            f" · input {control}{stale}"
+        )
+
     def _console_state_changed(self, state: str) -> None:
+        source = self.sender()
+        if source is self.looking_glass:
+            self.console_hint.setText(state)
+            if state == "closed" or state.startswith("error:") or (
+                state.endswith("pop-out required on Wayland")
+            ):
+                fallback = self._input_client()
+                if fallback is not None:
+                    self.console_stack.setCurrentWidget(fallback)
+            return
+        if source is not self.ivshmem and self.ivshmem.active:
+            return  # background VNC/SPICE is relay clipboard/recovery
+        if source is self.ivshmem and state.startswith("display relay"):
+            fallback = self._input_client()
+            if fallback is not None:
+                self.console_stack.setCurrentWidget(fallback)
+                self.console_hint.setText(f"{state} · using normal console")
+                return
         client = self._active_client()
         if state == "connected":
+            if source is self.ivshmem:
+                self.console_stack.setCurrentWidget(self.ivshmem)
+                client = self.ivshmem
             self._display_health = None  # re-read for whatever we just opened
             self._set_hint(self._connected_hint())
             if client is not None:
@@ -640,6 +1166,11 @@ class ConsoleMixin:
             self, "Save screenshot", f"{name}.png", "PNG image (*.png)"
         )
         if not path:
+            return
+
+        if self.ivshmem.active and self.ivshmem.current_image() is not None:
+            if not self.ivshmem.current_image().copy().save(path, "PNG"):
+                ErrorDialog(self, "Screenshot failed", "Could not write the PNG.").exec()
             return
 
         def save(data: bytes) -> None:

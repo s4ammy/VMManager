@@ -56,6 +56,7 @@ _QTKEY_TO_XT = {
     Qt.Key.Key_Escape: 0x01, Qt.Key.Key_Backspace: 0x0E, Qt.Key.Key_Tab: 0x0F,
     Qt.Key.Key_Return: 0x1C, Qt.Key.Key_Enter: 0x100 | 0x1C,
     Qt.Key.Key_Control: 0x1D, Qt.Key.Key_Shift: 0x2A, Qt.Key.Key_Alt: 0x38,
+    Qt.Key.Key_Meta: 0x100 | 0x5B,
     Qt.Key.Key_Space: 0x39, Qt.Key.Key_CapsLock: 0x3A,
     Qt.Key.Key_Up: 0x100 | 0x48, Qt.Key.Key_Down: 0x100 | 0x50,
     Qt.Key.Key_Left: 0x100 | 0x4B, Qt.Key.Key_Right: 0x100 | 0x4D,

@@ -1,0 +1,59 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=08/13/2026,1.0.0.0
+CatalogFile=VMManagerVhf.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DriverCopy=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+VMManagerVhf.sys=1
+
+[Manufacturer]
+%ProviderName%=Models,NTamd64
+
+[Models.NTamd64]
+%DeviceName%=Install,Root\VMManagerVHF
+
+[Install.NT]
+CopyFiles=DriverCopy
+
+[DriverCopy]
+VMManagerVhf.sys
+
+[Install.NT.HW]
+AddReg=Install.AddReg
+
+[Install.AddReg]
+HKR,,LowerFilters,0x00010000,"vhf"
+; Only SYSTEM, administrators and the interactive console user may submit.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[Install.NT.Services]
+AddService=VMManagerVhf,0x00000002,Service
+
+[Service]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\VMManagerVhf.sys
+
+[Install.NT.Wdf]
+KmdfService=VMManagerVhf,Kmdf
+
+[Kmdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="VMManager"
+DeviceName="VMManager Virtual Keyboard and Pointer"
+ServiceName="VMManager Virtual HID"
+DiskName="VMManager Smooth Console Driver Disk"

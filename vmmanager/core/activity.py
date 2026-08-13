@@ -43,6 +43,7 @@ EXTRA_WRITES = frozenset({
     "svc_agent_action", "svc_change_media", "svc_clone", "svc_delete",
     "svc_deploy_stack", "svc_domain_action", "svc_export_vm",
     "svc_guest_exec", "svc_linked_clone", "svc_network_action",
+    "svc_guest_exec_program", "svc_fix_looking_glass_access",
     "svc_persist_vfio", "svc_clear_persist_vfio", "svc_pool_action",
     "svc_redefine_network", "svc_redefine_network_ex", "svc_resize_volume",
     "svc_send_file", "svc_switch_mode", "svc_teardown_stack",
@@ -64,6 +65,10 @@ READS = frozenset({
     "svc_compare_machines",
     "svc_compare_definitions",
     "svc_capture_profile",  # reads a machine; saving the result is separate
+    "svc_display_relay_info",  # reads live XML and changes nothing
+    "svc_display_relay_config",  # reads persistent XML and changes nothing
+    "svc_looking_glass_info",  # reads persistent/live XML and changes nothing
+    "svc_looking_glass_guest_info",  # read-only guest device/registry probe
 })
 
 

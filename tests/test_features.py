@@ -128,11 +128,31 @@ def test_looking_glass_device_is_written_and_removed(testconn, domain):
     assert svc_get_features(uuid).shmem_mb == 128
     root = ET.fromstring(domain.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
     shmem = root.find("devices/shmem")
-    assert shmem is not None and shmem.get("name") == "looking-glass"
+    assert shmem is not None and shmem.get("name").startswith("looking-glass-")
     assert shmem.find("model").get("type") == "ivshmem-plain"
 
     svc_set_features(uuid, GuestFeatures(), SUPPORT)
     assert svc_get_features(uuid).shmem_mb == 0
+
+
+def test_looking_glass_read_ignores_vmmanager_display_relay(testconn, domain):
+    import xml.etree.ElementTree as ET
+
+    from vmmanager.libvirt_service import svc_get_features, svc_set_features
+
+    root = ET.fromstring(domain.XMLDesc(2))
+    devices = root.find("devices")
+    relay = ET.Element("shmem", {"name": "vmmanager-display-test"})
+    ET.SubElement(relay, "model", {"type": "ivshmem-plain"})
+    size = ET.SubElement(relay, "size", {"unit": "M"})
+    size.text = "64"
+    devices.insert(0, relay)
+    testconn.defineXML(ET.tostring(root, encoding="unicode"))
+
+    uuid = domain.UUIDString()
+    assert svc_get_features(uuid).shmem_mb == 0
+    svc_set_features(uuid, GuestFeatures(shmem_mb=128), SUPPORT)
+    assert svc_get_features(uuid).shmem_mb == 128
 
 
 def test_evdev_devices_are_written_with_a_grab_on_the_first(testconn, domain):

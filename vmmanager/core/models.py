@@ -286,6 +286,63 @@ class GraphicsInfo:
     tls_port: int = -1  # SPICE's separate TLS port; -1 when none
 
 @dataclass(frozen=True)
+class DisplayRelayInfo:
+    """One local VMManager IddCx/IVSHMEM graphical-console endpoint."""
+
+    name: str
+    path: str
+    size: int
+    control_path: str = ""
+    control_name: str = "org.vmmanager.display.0"
+
+
+@dataclass(frozen=True)
+class LookingGlassInfo:
+    """The host-side pieces of one domain's Looking Glass connection."""
+
+    configured: bool = False
+    running: bool = False
+    name: str = ""
+    path: str = ""
+    size: int = 0
+    spice_host: str = "127.0.0.1"
+    spice_port: int = -1
+    spice_socket: str = ""
+    spice_channel: bool = False
+
+    @property
+    def input_ready(self) -> bool:
+        # An inactive auto-port is assigned only when QEMU starts.  The
+        # channel is therefore enough to call the persistent definition
+        # ready; a running machine must also expose its live endpoint.
+        return self.spice_channel and (
+            not self.running or self.spice_port > 0 or bool(self.spice_socket)
+        )
+
+    def problems(self) -> tuple[str, ...]:
+        problems: list[str] = []
+        if not self.configured:
+            problems.append("Looking Glass shared memory is not configured")
+        if not self.spice_channel:
+            problems.append("the SPICE agent/input channel is missing")
+        if self.running and self.spice_port <= 0 and not self.spice_socket:
+            problems.append("the running VM has no connectable SPICE input endpoint")
+        return tuple(problems)
+
+
+@dataclass(frozen=True)
+class LookingGlassGuestInfo:
+    """What the Windows guest reports about its IDD and virtual HID."""
+
+    checked: bool = False
+    installed: bool = False
+    display_ready: bool = False
+    input_ready: bool = False
+    default_refresh: float = 0.0
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class DisplayHealth:
     """Why the graphical console is as good, or as bad, as it is.
 

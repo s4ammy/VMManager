@@ -10,6 +10,10 @@ so.
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
+
+import libvirt
+import pytest
 
 from vmmanager.core.models import DisplayHealth
 
@@ -189,6 +193,128 @@ def test_a_spice_only_machine_is_still_returned_without_spice_glib():
     from vmmanager.pages.detail.console import pick_display
 
     assert pick_display([_gfx("spice", 5901)], spice_available=False).type == "spice"
+
+
+def test_vmmanager_relay_is_distinct_from_looking_glass():
+    from vmmanager.core.console import display_relay_from_xml
+
+    relay = display_relay_from_xml("""
+      <domain><devices>
+        <shmem name='looking-glass'>
+          <model type='ivshmem-plain'/><size unit='M'>32</size>
+        </shmem>
+        <shmem name='vmmanager-display-builder'>
+          <model type='ivshmem-plain'/><size unit='M'>64</size>
+        </shmem>
+        <channel type='unix'>
+          <source mode='bind' path='/run/vmmanager-builder.sock'/>
+          <target type='virtio' name='org.vmmanager.display.0'/>
+        </channel>
+      </devices></domain>
+    """)
+    assert relay.name == "vmmanager-display-builder"
+    assert relay.path == "/dev/shm/vmmanager-display-builder"
+    assert relay.size == 64 * 1024 * 1024
+    assert relay.control_path == "/run/vmmanager-builder.sock"
+
+
+def test_non_vmmanager_shared_memory_is_not_a_console_relay():
+    from vmmanager.core.console import display_relay_from_xml
+
+    assert display_relay_from_xml("""
+      <domain><devices><shmem name='looking-glass'>
+        <model type='ivshmem-plain'/><size unit='M'>64</size>
+      </shmem></devices></domain>
+    """) is None
+
+
+def test_smooth_console_configuration_is_scoped_and_reversible(testconn, domain):
+    from vmmanager.libvirt_service import (
+        svc_display_relay_config,
+        svc_set_display_relay,
+    )
+
+    uuid = domain.UUIDString()
+    domain.destroy()
+    root = ET.fromstring(domain.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+    devices = root.find("devices")
+    looking_glass = ET.SubElement(devices, "shmem", {"name": "looking-glass"})
+    ET.SubElement(looking_glass, "model", {"type": "ivshmem-plain"})
+    size = ET.SubElement(looking_glass, "size", {"unit": "M"})
+    size.text = "32"
+    other = ET.SubElement(devices, "channel", {"type": "unix"})
+    ET.SubElement(other, "target", {"type": "virtio", "name": "example.other"})
+    testconn.defineXML(ET.tostring(root, encoding="unicode"))
+
+    svc_set_display_relay(uuid, True, 128)
+    relay = svc_display_relay_config(uuid)
+    assert relay is not None
+    assert relay.name.startswith("vmmanager-display-")
+    assert relay.size == 128 * 1024 * 1024
+    assert relay.control_path == ""
+    assert relay.control_name == "org.vmmanager.display.0"
+
+    changed = ET.fromstring(domain.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+    assert changed.find("devices/shmem[@name='looking-glass']") is not None
+    assert changed.find("devices/channel/target[@name='example.other']") is not None
+    assert changed.find(
+        "devices/channel/target[@name='org.vmmanager.display.0']"
+    ) is not None
+
+    svc_set_display_relay(uuid, False)
+    assert svc_display_relay_config(uuid) is None
+    changed = ET.fromstring(domain.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+    assert changed.find("devices/shmem[@name='looking-glass']") is not None
+    assert changed.find("devices/channel/target[@name='example.other']") is not None
+
+
+def test_smooth_console_hardware_change_requires_shutdown(domain):
+    from vmmanager.libvirt_service import svc_set_display_relay
+
+    with pytest.raises(RuntimeError, match="Shut the machine down"):
+        svc_set_display_relay(domain.UUIDString(), True)
+
+
+def test_console_keeps_normal_display_as_input_behind_relay(qapp, monkeypatch):
+    from vmmanager.core.models import DisplayRelayInfo
+    from vmmanager.pages.detail import DetailPage
+    import vmmanager.pages.detail.console as console_module
+
+    page = DetailPage()
+    page.uuid = "relay-vm"
+    page._snap = type("Snap", (), {"state": "running"})()
+    page.tabs.setCurrentIndex(page.TAB_CONSOLE)
+    display = _gfx("vnc", 5900)
+    relay = DisplayRelayInfo(
+        "vmmanager-display-relay-vm",
+        "/dev/shm/vmmanager-display-relay-vm",
+        64,
+        "/run/relay.sock",
+    )
+    opened = []
+    mapped = []
+
+    monkeypatch.setattr(console_module, "svc_display_relay_info", lambda _u: relay)
+    monkeypatch.setattr(console_module, "svc_display_relay_config", lambda _u: relay)
+    monkeypatch.setattr(console_module, "svc_graphics_info", lambda _u: [display])
+    monkeypatch.setattr(
+        console_module,
+        "svc_looking_glass_info",
+        lambda _u: __import__(
+            "vmmanager.core.models", fromlist=["LookingGlassInfo"]
+        ).LookingGlassInfo(),
+    )
+    monkeypatch.setattr(console_module, "run_task", lambda fn, done, failed: done(fn()))
+    monkeypatch.setattr(page, "_open_display", lambda d, show=True: opened.append((d, show)) or page.vnc)
+    monkeypatch.setattr(page.ivshmem, "open_path", mapped.append)
+
+    page._connect_console(forced=True)
+
+    assert opened == [(display, False)]
+    assert mapped == [relay.path]
+    assert page.ivshmem._input_delegate is page.vnc
+    assert page.ivshmem._control_path == relay.control_path
+    assert page.console_stack.currentWidget() is page.ivshmem
 
 
 def test_a_display_with_no_port_is_not_connectable():

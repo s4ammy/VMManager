@@ -136,11 +136,11 @@ def console_force_xwayland() -> bool:
     Qt's Wayland plugin does not implement shortcut inhibition, so on a
     Wayland session Super and Alt+Tab always go to the desktop however the
     console asks for them. Under XWayland the X11 grab is granted and the
-    guest gets every key. It is off by default because it costs the rest of
-    the app native Wayland output - fractional scaling, chiefly - and only
-    the console gains anything.
+    guest gets every key. It defaults on because a graphical VM console that
+    leaks Super and Alt+Tab to the host is much more surprising than the
+    fractional-scaling tradeoff. It can still be disabled explicitly.
     """
-    return QSettings(*_SETTINGS).value("console_force_xwayland", "false") in (
+    return QSettings(*_SETTINGS).value("console_force_xwayland", "true") in (
         "true", True
     )
 
@@ -394,7 +394,7 @@ class SettingsPage(QWidget):
         # already granted, so the option would be a switch that does nothing.
         if QApplication.instance().platformName().startswith("wayland"):
             self.force_xwayland = QCheckBox(
-                "Capture Super and Alt+Tab as well (starts under XWayland)"
+                "Capture Super and Alt+Tab too (restart under XWayland)"
             )
             self.force_xwayland.setToolTip(
                 "Wayland keeps those keys for the desktop, and Qt has no way "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage
@@ -46,6 +47,7 @@ from ...dialogs import (
     HostDeviceDialog,
     PassthroughDialog,
     GuestFeaturesDialog,
+    LookingGlassSetupDialog,
     ShareFolderDialog,
     TuningDialog,
     _tuning_cpu_limits,
@@ -101,9 +103,19 @@ from ...libvirt_service import (
     svc_get_hardware,
     svc_get_xml,
     svc_display_health,
+    svc_display_relay_config,
+    svc_display_relay_info,
+    svc_fix_looking_glass_access,
     svc_graphics_info,
     svc_guest_exec,
     svc_guest_info,
+    svc_install_looking_glass_idd,
+    svc_looking_glass_guest_info,
+    svc_looking_glass_info,
+    svc_remove_looking_glass_access,
+    svc_set_looking_glass_primary,
+    svc_set_looking_glass_refresh,
+    looking_glass_path_writable,
     svc_iommu_report,
     svc_list_checkpoints,
     svc_list_host_devices,
@@ -134,6 +146,8 @@ from ...libvirt_service import (
     read_device_ids,
     svc_nwfilter_names,
     svc_set_nic_filter,
+    svc_set_display_relay,
+    svc_set_looking_glass,
     svc_list_snapshots,
     svc_qemu_cmdline,
     svc_remove_sound,
@@ -193,6 +207,12 @@ from ...libvirt_service import (
     open_external,
 )
 from ...console.serialterm import SerialSession, TerminalWidget
+from ...console.ivshmem import IvshmemClient
+from ...console.looking_glass import (
+    LookingGlassViewer,
+    find_client as find_looking_glass_client,
+    save_client_path as save_looking_glass_client_path,
+)
 from ...console.spice import SPICE_AVAILABLE, SpiceClient
 from ...logs import log
 from ...tasks import connect_guarded, run_task

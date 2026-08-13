@@ -37,7 +37,8 @@ def test_every_service_function_is_deliberately_classified():
 
     known_reads = {
         "svc_backing_chain", "svc_backing_index", "svc_definition_diff",
-        "svc_display_health", "svc_feature_support", "svc_fetch_file",
+        "svc_display_health", "svc_display_relay_config",
+        "svc_feature_support", "svc_fetch_file",
         "svc_get_device_xml", "svc_get_features", "svc_get_hardware",
         "svc_get_network_def", "svc_get_network_spec", "svc_get_nwfilter_xml",
         "svc_get_on_crash", "svc_get_tuning", "svc_get_xml",

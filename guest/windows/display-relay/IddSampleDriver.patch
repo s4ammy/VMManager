@@ -1,0 +1,434 @@
+diff --git a/video/IndirectDisplay/IddSampleDriver/Driver.cpp b/video/IndirectDisplay/IddSampleDriver/Driver.cpp
+index ae06029..c08a6e6 100644
+--- a/video/IndirectDisplay/IddSampleDriver/Driver.cpp
++++ b/video/IndirectDisplay/IddSampleDriver/Driver.cpp
+@@ -18,17 +18,319 @@ Environment:
+ #include "Driver.h"
+ #include "Driver.tmh"
+ 
++#include <algorithm>
++#include <cstdio>
++#include <cfgmgr32.h>
++#include <intrin.h>
++
++#pragma comment(lib, "Cfgmgr32.lib")
++
+ using namespace std;
+ using namespace Microsoft::IndirectDisp;
+ using namespace Microsoft::WRL;
+ 
++namespace
++{
++    const GUID GUID_DEVINTERFACE_IVSHMEM = {
++        0xdf576976, 0x569d, 0x4672,
++        {0x95, 0xa0, 0xf5, 0x7e, 0x4e, 0xa0, 0xb2, 0x10}
++    };
++
++    using IVSHMEM_SIZE = UINT64;
++
++    constexpr UINT8 IVSHMEM_CACHE_WRITECOMBINED = 2;
++    constexpr ULONG IOCTL_IVSHMEM_REQUEST_MMAP =
++        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS);
++    constexpr ULONG IOCTL_IVSHMEM_RELEASE_MMAP =
++        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS);
++
++    struct IvshmemMmapConfig
++    {
++        UINT8 CacheMode;
++    };
++
++    struct IvshmemMmap
++    {
++        UINT16 PeerId;
++        IVSHMEM_SIZE Size;
++        PVOID Pointer;
++        UINT16 Vectors;
++    };
++
++#pragma pack(push, 1)
++    struct VMManagerFrameHeader
++    {
++        CHAR Magic[8];
++        UINT32 Version;
++        UINT32 HeaderSize;
++        UINT64 RegionSize;
++        UINT64 Generation;
++        UINT32 Width;
++        UINT32 Height;
++        UINT32 Stride;
++        UINT32 PixelFormat;
++        UINT32 RefreshNumerator;
++        UINT32 RefreshDenominator;
++        UINT32 SlotCount;
++        UINT32 SlotSize;
++        UINT32 CurrentSlot;
++        UINT32 ProducerState;
++        UINT64 FrameSequence;
++        UINT64 Qpc;
++        UINT64 QpcFrequency;
++        UINT64 DroppedFrames;
++    };
++#pragma pack(pop)
++
++    static_assert(sizeof(IvshmemMmap) == 32);
++    static_assert(sizeof(VMManagerFrameHeader) == 104);
++    static_assert(offsetof(VMManagerFrameHeader, FrameSequence) == 72);
++
++    constexpr CHAR VMManagerFrameMagic[8] = {'V', 'M', 'M', 'I', 'D', 'D', 'C', '1'};
++    constexpr UINT32 VMManagerFrameVersion = 1;
++    constexpr UINT32 VMManagerHeaderSize = 4096;
++    constexpr UINT32 VMManagerPixelFormatBgra8 = 1;
++    constexpr UINT32 VMManagerProducerStarting = 1;
++    constexpr UINT32 VMManagerProducerRunning = 2;
++    constexpr UINT32 VMManagerSlotCount = 3;
++
++    volatile LONG VMManagerRefreshNumerator = 120;
++    volatile LONG VMManagerRefreshDenominator = 1;
++
++    void WriteTransportStatus(const char* Message, DWORD Error = ERROR_SUCCESS)
++    {
++        HANDLE File = CreateFileW(
++            L"C:\\ProgramData\\VMManagerIddCx\\transport-status.txt",
++            GENERIC_WRITE,
++            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            nullptr,
++            CREATE_ALWAYS,
++            FILE_ATTRIBUTE_NORMAL,
++            nullptr);
++        if (File == INVALID_HANDLE_VALUE)
++        {
++            return;
++        }
++
++        char Text[256] = {};
++        const int Length = sprintf_s(Text, "%s\r\nerror=%lu\r\n", Message, Error);
++        DWORD Written = 0;
++        WriteFile(File, Text, static_cast<DWORD>(std::max(Length, 0)), &Written, nullptr);
++        CloseHandle(File);
++    }
++
++    class VMManagerFrameTransport
++    {
++    public:
++        ~VMManagerFrameTransport()
++        {
++            Close();
++        }
++
++        bool Initialize()
++        {
++            ULONG CharacterCount = 0;
++            CONFIGRET Result = CM_Get_Device_Interface_List_SizeW(
++                &CharacterCount,
++                const_cast<GUID*>(&GUID_DEVINTERFACE_IVSHMEM),
++                nullptr,
++                CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
++            if (Result != CR_SUCCESS || CharacterCount <= 1)
++            {
++                WriteTransportStatus("ivshmem-interface-list-size-failed", Result);
++                return false;
++            }
++
++            std::vector<WCHAR> Paths(CharacterCount);
++            Result = CM_Get_Device_Interface_ListW(
++                const_cast<GUID*>(&GUID_DEVINTERFACE_IVSHMEM),
++                nullptr,
++                Paths.data(),
++                CharacterCount,
++                CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
++            if (Result != CR_SUCCESS || Paths[0] == L'\0')
++            {
++                WriteTransportStatus("ivshmem-interface-list-failed", Result);
++                return false;
++            }
++
++            m_Device = CreateFileW(
++                Paths.data(),
++                0,
++                0,
++                nullptr,
++                OPEN_EXISTING,
++                FILE_ATTRIBUTE_NORMAL,
++                nullptr);
++            if (m_Device == INVALID_HANDLE_VALUE)
++            {
++                WriteTransportStatus("ivshmem-open-failed", GetLastError());
++                return false;
++            }
++
++            IvshmemMmapConfig Config = {IVSHMEM_CACHE_WRITECOMBINED};
++            IvshmemMmap Mapping = {};
++            DWORD Returned = 0;
++            if (!DeviceIoControl(
++                    m_Device,
++                    IOCTL_IVSHMEM_REQUEST_MMAP,
++                    &Config,
++                    sizeof(Config),
++                    &Mapping,
++                    sizeof(Mapping),
++                    &Returned,
++                    nullptr))
++            {
++                const DWORD Error = GetLastError();
++                WriteTransportStatus("ivshmem-map-failed", Error);
++                Close();
++                return false;
++            }
++            if (Mapping.Pointer == nullptr || Mapping.Size < VMManagerHeaderSize)
++            {
++                WriteTransportStatus("ivshmem-map-invalid", ERROR_BAD_LENGTH);
++                Close();
++                return false;
++            }
++
++            m_Base = static_cast<BYTE*>(Mapping.Pointer);
++            m_Size = Mapping.Size;
++            m_Header = reinterpret_cast<VMManagerFrameHeader*>(m_Base);
++            LARGE_INTEGER Frequency = {};
++            QueryPerformanceFrequency(&Frequency);
++            m_QpcFrequency = static_cast<UINT64>(Frequency.QuadPart);
++            WriteTransportStatus("ready");
++            return true;
++        }
++
++        bool Publish(const D3D11_TEXTURE2D_DESC& Description, const D3D11_MAPPED_SUBRESOURCE& Mapped)
++        {
++            if (m_Header == nullptr || Description.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
++            {
++                return false;
++            }
++
++            const UINT64 PackedStride = static_cast<UINT64>(Description.Width) * 4;
++            const UINT64 FrameBytes = PackedStride * Description.Height;
++            const UINT64 Needed = VMManagerHeaderSize + (VMManagerSlotCount * FrameBytes);
++            if (FrameBytes > UINT32_MAX || Needed > m_Size || Mapped.RowPitch < PackedStride)
++            {
++                return false;
++            }
++
++            if (m_Width != Description.Width || m_Height != Description.Height)
++            {
++                InitializeLayout(Description.Width, Description.Height, static_cast<UINT32>(FrameBytes));
++            }
++
++            const UINT64 NextSequence = m_Sequence + 1;
++            const UINT32 Slot = static_cast<UINT32>((NextSequence - 1) % VMManagerSlotCount);
++            BYTE* Destination = m_Base + VMManagerHeaderSize + (static_cast<UINT64>(Slot) * FrameBytes);
++            const BYTE* Source = static_cast<const BYTE*>(Mapped.pData);
++            if (Mapped.RowPitch == PackedStride)
++            {
++                memcpy(Destination, Source, static_cast<size_t>(FrameBytes));
++            }
++            else
++            {
++                for (UINT32 Row = 0; Row < Description.Height; ++Row)
++                {
++                    memcpy(
++                        Destination + (static_cast<size_t>(Row) * PackedStride),
++                        Source + (static_cast<size_t>(Row) * Mapped.RowPitch),
++                        static_cast<size_t>(PackedStride));
++                }
++            }
++
++            LARGE_INTEGER Counter = {};
++            QueryPerformanceCounter(&Counter);
++            m_Header->Qpc = static_cast<UINT64>(Counter.QuadPart);
++            m_Header->CurrentSlot = Slot;
++            m_Header->ProducerState = VMManagerProducerRunning;
++            _mm_sfence();
++            *reinterpret_cast<volatile UINT64*>(&m_Header->FrameSequence) = NextSequence;
++            _mm_sfence();
++            m_Sequence = NextSequence;
++            return true;
++        }
++
++    private:
++        void InitializeLayout(UINT32 Width, UINT32 Height, UINT32 FrameBytes)
++        {
++            ZeroMemory(m_Header, VMManagerHeaderSize);
++            m_Header->Version = VMManagerFrameVersion;
++            m_Header->HeaderSize = VMManagerHeaderSize;
++            m_Header->RegionSize = m_Size;
++            m_Header->Generation = ++m_Generation;
++            m_Header->Width = Width;
++            m_Header->Height = Height;
++            m_Header->Stride = Width * 4;
++            m_Header->PixelFormat = VMManagerPixelFormatBgra8;
++            m_Header->RefreshNumerator = static_cast<UINT32>(
++                InterlockedCompareExchange(&VMManagerRefreshNumerator, 0, 0));
++            m_Header->RefreshDenominator = static_cast<UINT32>(
++                InterlockedCompareExchange(&VMManagerRefreshDenominator, 0, 0));
++            m_Header->SlotCount = VMManagerSlotCount;
++            m_Header->SlotSize = FrameBytes;
++            m_Header->ProducerState = VMManagerProducerStarting;
++            m_Header->QpcFrequency = m_QpcFrequency;
++            m_Width = Width;
++            m_Height = Height;
++            m_Sequence = 0;
++            _mm_sfence();
++            memcpy(m_Header->Magic, VMManagerFrameMagic, sizeof(VMManagerFrameMagic));
++            _mm_sfence();
++        }
++
++        void Close()
++        {
++            if (m_Header != nullptr)
++            {
++                m_Header->ProducerState = 0;
++                _mm_sfence();
++            }
++            if (m_Device != INVALID_HANDLE_VALUE)
++            {
++                DWORD Returned = 0;
++                DeviceIoControl(
++                    m_Device,
++                    IOCTL_IVSHMEM_RELEASE_MMAP,
++                    nullptr,
++                    0,
++                    nullptr,
++                    0,
++                    &Returned,
++                    nullptr);
++                CloseHandle(m_Device);
++            }
++            m_Device = INVALID_HANDLE_VALUE;
++            m_Base = nullptr;
++            m_Header = nullptr;
++            m_Size = 0;
++        }
++
++        HANDLE m_Device = INVALID_HANDLE_VALUE;
++        BYTE* m_Base = nullptr;
++        VMManagerFrameHeader* m_Header = nullptr;
++        UINT64 m_Size = 0;
++        UINT64 m_QpcFrequency = 0;
++        UINT64 m_Generation = 0;
++        UINT64 m_Sequence = 0;
++        UINT32 m_Width = 0;
++        UINT32 m_Height = 0;
++    };
++}
++
+ #pragma region SampleMonitors
+ 
+-static constexpr DWORD IDD_SAMPLE_MONITOR_COUNT = 3; // If monitor count > ARRAYSIZE(s_SampleMonitors), we create edid-less monitors
++static constexpr DWORD IDD_SAMPLE_MONITOR_COUNT = 1; // VMManager prototype: one same-console virtual monitor
+ 
+ // Default modes reported for edid-less monitors. The first mode is set as preferred
+ static const struct IndirectSampleMonitor::SampleMonitorMode s_SampleDefaultModes[] = 
+ {
++    { 1920, 1080, 144 },
++    { 1920, 1080, 120 },
++    { 1920, 1080, 90 },
+     { 1920, 1080, 60 },
+     { 1600,  900, 60 },
+     { 1024,  768, 75 },
+@@ -49,7 +351,7 @@ static const struct IndirectSampleMonitor s_SampleMonitors[] =
+             0x9B,0xFA,0xFA,0x40,0x01,0x0A,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x2C
+         },
+         {
+-            { 2560, 1440, 144 },
++            { 1920, 1080, 120 },
+             { 1920, 1080,  60 },
+             { 1024,  768,  60 },
+         },
+@@ -384,6 +686,11 @@ void SwapChainProcessor::RunCore()
+         return;
+     }
+ 
++    VMManagerFrameTransport Transport;
++    Transport.Initialize();
++    ComPtr<ID3D11Texture2D> StagingTexture;
++    D3D11_TEXTURE2D_DESC StagingDescription = {};
++
+     // Acquire and release buffers in a loop
+     for (;;)
+     {
+@@ -425,6 +732,41 @@ void SwapChainProcessor::RunCore()
+             // We have new frame to process, the surface has a reference on it that the driver has to release
+             AcquiredBuffer.Attach(Buffer.MetaData.pSurface);
+ 
++            ComPtr<ID3D11Texture2D> Texture;
++            D3D11_TEXTURE2D_DESC SurfaceDescription = {};
++            HRESULT CopyResult = AcquiredBuffer.As(&Texture);
++            if (SUCCEEDED(CopyResult))
++            {
++                Texture->GetDesc(&SurfaceDescription);
++                if (StagingTexture == nullptr ||
++                    StagingDescription.Width != SurfaceDescription.Width ||
++                    StagingDescription.Height != SurfaceDescription.Height ||
++                    StagingDescription.Format != SurfaceDescription.Format)
++                {
++                    StagingTexture.Reset();
++                    StagingDescription = SurfaceDescription;
++                    StagingDescription.Usage = D3D11_USAGE_STAGING;
++                    StagingDescription.BindFlags = 0;
++                    StagingDescription.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++                    StagingDescription.MiscFlags = 0;
++                    CopyResult = m_Device->Device->CreateTexture2D(
++                        &StagingDescription, nullptr, &StagingTexture);
++                }
++
++                if (SUCCEEDED(CopyResult) && StagingTexture != nullptr)
++                {
++                    m_Device->DeviceContext->CopyResource(StagingTexture.Get(), Texture.Get());
++                    D3D11_MAPPED_SUBRESOURCE Mapped = {};
++                    CopyResult = m_Device->DeviceContext->Map(
++                        StagingTexture.Get(), 0, D3D11_MAP_READ, 0, &Mapped);
++                    if (SUCCEEDED(CopyResult))
++                    {
++                        Transport.Publish(SurfaceDescription, Mapped);
++                        m_Device->DeviceContext->Unmap(StagingTexture.Get(), 0);
++                    }
++                }
++            }
++
+             // ==============================
+             // TODO: Process the frame here
+             //
+@@ -658,9 +1000,27 @@ _Use_decl_annotations_
+ NTSTATUS IddSampleAdapterCommitModes(IDDCX_ADAPTER AdapterObject, const IDARG_IN_COMMITMODES* pInArgs)
+ {
+     UNREFERENCED_PARAMETER(AdapterObject);
+-    UNREFERENCED_PARAMETER(pInArgs);
+ 
+-    // For the sample, do nothing when modes are picked - the swap-chain is taken care of by IddCx
++    // The swap chain itself is taken care of by IddCx. Retain the committed
++    // signal rate so the IVSHMEM consumer sees the real Windows target mode,
++    // rather than a compile-time nominal rate.
++    for (UINT PathIndex = 0; PathIndex < pInArgs->PathCount; ++PathIndex)
++    {
++        const auto& Path = pInArgs->pPaths[PathIndex];
++        if ((Path.Flags & IDDCX_PATH_FLAGS_ACTIVE) == 0)
++        {
++            continue;
++        }
++        const auto& Rate = Path.TargetVideoSignalInfo.vSyncFreq;
++        if (Rate.Numerator != 0 && Rate.Denominator != 0 &&
++            Rate.Numerator <= LONG_MAX && Rate.Denominator <= LONG_MAX)
++        {
++            InterlockedExchange(
++                &VMManagerRefreshNumerator, static_cast<LONG>(Rate.Numerator));
++            InterlockedExchange(
++                &VMManagerRefreshDenominator, static_cast<LONG>(Rate.Denominator));
++        }
++    }
+ 
+     // ==============================
+     // TODO: In a real driver, this function would be used to reconfigure the device to commit the new modes. Loop
+@@ -774,6 +1134,15 @@ NTSTATUS IddSampleMonitorQueryModes(IDDCX_MONITOR MonitorObject, const IDARG_IN_
++    TargetModes.push_back(CreateIddCxTargetMode(2560, 1440, 165));
++    TargetModes.push_back(CreateIddCxTargetMode(2560, 1440, 144));
++    TargetModes.push_back(CreateIddCxTargetMode(2560, 1440, 120));
++    TargetModes.push_back(CreateIddCxTargetMode(2560, 1440, 100));
+     TargetModes.push_back(CreateIddCxTargetMode(2560, 1440, 90));
+     TargetModes.push_back(CreateIddCxTargetMode(2560, 1440, 60));
++    TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 240));
++    TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 200));
++    TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 165));
+     TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 144));
++    TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 120));
++    TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 100));
+     TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 90));
+     TargetModes.push_back(CreateIddCxTargetMode(1920, 1080, 60));
+     TargetModes.push_back(CreateIddCxTargetMode(1600,  900, 60));

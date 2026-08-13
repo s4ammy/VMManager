@@ -253,7 +253,15 @@ def test_a_granted_grab_does_not_apologise(qapp, monkeypatch):
     assert grab.hint().startswith("every key goes to the guest")
 
 
-def test_xwayland_is_only_forced_when_it_was_asked_for(monkeypatch, scratch_settings):
+def test_windows_key_has_an_extended_xt_fallback():
+    from vmmanager.console.spice import _QTKEY_TO_XT
+
+    assert _QTKEY_TO_XT[Qt.Key.Key_Meta] == 0x15B
+
+
+def test_xwayland_full_grab_is_default_but_can_be_disabled(
+    monkeypatch, scratch_settings
+):
     """The platform is chosen once, before QApplication, so this runs early
     and has to be sure about it."""
     from vmmanager.__main__ import _honour_xwayland_preference
@@ -262,11 +270,12 @@ def test_xwayland_is_only_forced_when_it_was_asked_for(monkeypatch, scratch_sett
     env = {"XDG_SESSION_TYPE": "wayland"}
     monkeypatch.setattr("os.environ", env)
     _honour_xwayland_preference()
-    assert "QT_QPA_PLATFORM" not in env, "off by default"
+    assert env["QT_QPA_PLATFORM"] == "xcb", "full console grabs are the default"
 
-    save_console_force_xwayland(True)
+    env.pop("QT_QPA_PLATFORM")
+    save_console_force_xwayland(False)
     _honour_xwayland_preference()
-    assert env["QT_QPA_PLATFORM"] == "xcb"
+    assert "QT_QPA_PLATFORM" not in env, "an explicit opt-out stays native"
 
 
 def test_an_explicit_platform_in_the_environment_wins(monkeypatch, scratch_settings):

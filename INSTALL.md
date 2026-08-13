@@ -56,6 +56,30 @@ Then start it from your menu, or:
 Everything else is optional - see
 [Things it needs help for](FEATURES.md#things-it-needs-help-for).
 
+### Looking Glass console
+
+Install `looking-glass-client` on the Linux host. A package install is ideal,
+but VMManager also detects `~/.local/bin/looking-glass-client` and lets you
+choose a custom build. For each Windows VM, open **Console → ⋯ → Looking Glass
+→ Setup and readiness**. That one screen can:
+
+- add a per-VM IVSHMEM device, SPICE input channel and USB tablet while the VM
+  is shut down;
+- create persistent, narrowly scoped `/dev/shm` permissions through polkit;
+- upload and silently run a matching official `looking-glass-idd-setup.exe`
+  through qemu-guest-agent; and
+- make the Looking Glass IDD Windows' primary/only display, with a recovery
+  action that switches back to the normal VirtIO display; and
+- read the IDD rate and match it to the monitor holding the VMManager window.
+
+Use a client and IDD from the same Looking Glass release. Officially signed
+packages do not require Windows test-signing mode. A locally built or modified
+driver still requires test signing and Secure Boot disabled.
+
+VMManager can embed the native Looking Glass X11 window when it is running via
+X11/XWayland. Native Wayland deliberately falls back to **Pop out LG** because
+Wayland does not permit one application to embed another application's window.
+
 ## Arch Linux
 
 There is a PKGBUILD, which pulls the dependencies from the repositories rather
