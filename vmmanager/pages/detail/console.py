@@ -80,6 +80,11 @@ class ConsoleMixin:
         self.ivshmem.metrics_changed.connect(self._relay_metrics_changed)
         self.looking_glass = LookingGlassViewer()
         self.looking_glass.state_changed.connect(self._console_state_changed)
+        self._lg_waiting_for_login = False
+        self._lg_session_probe_pending = False
+        self._lg_session_timer = QTimer(self)
+        self._lg_session_timer.setInterval(2000)
+        self._lg_session_timer.timeout.connect(self._retry_looking_glass_login)
         self.console_stack = QStackedWidget()
         self.console_stack.setMinimumHeight(300)
         self.console_stack.addWidget(self.vnc)
@@ -252,6 +257,13 @@ class ConsoleMixin:
         embedded.setEnabled(bool(info and info.running and info.configured and client))
         popout = lg.addAction("Pop out native client", self._popout_looking_glass)
         popout.setEnabled(bool(info and info.running and info.configured and client))
+        recovery = lg.addAction(
+            "Use recovery display for sign-in / UAC",
+            self._use_looking_glass_recovery,
+        )
+        recovery.setEnabled(
+            self._input_client() is not None or self._vnc_target is not None
+        )
         lg.addAction("Setup and readiness…", self._show_looking_glass_setup)
         if info and info.running and info.path and not looking_glass_path_writable(info):
             lg.addAction("Fix shared-memory access", self._fix_looking_glass_access)
@@ -585,34 +597,74 @@ class ConsoleMixin:
         )
 
     def _open_looking_glass(self) -> None:
-        info = self._looking_glass_info
-        if not self.uuid or info is None:
-            return
-        if not looking_glass_path_writable(info):
-            self._show_looking_glass_setup()
-            return
-        self.looking_glass.configure(
-            self.uuid,
-            self._snap.name if self._snap else "machine",
-            info,
-        )
-        self.console_stack.setCurrentWidget(self.looking_glass)
-        self.looking_glass.open_embedded()
+        self._launch_looking_glass(popout=False)
 
     def _popout_looking_glass(self) -> None:
-        info = self._looking_glass_info
-        if not self.uuid or info is None:
-            self._show_looking_glass_setup()
+        self._launch_looking_glass(popout=True)
+
+    def _launch_looking_glass(self, *, popout: bool) -> None:
+        """Launch against the VM's current live SHM and SPICE endpoints."""
+
+        if not self.uuid:
             return
-        if not looking_glass_path_writable(info):
-            self._show_looking_glass_setup()
-            return
-        self.looking_glass.configure(
-            self.uuid,
-            self._snap.name if self._snap else "machine",
-            info,
+        uuid = self.uuid
+        self.console_hint.setText("checking the live Looking Glass endpoint…")
+
+        def launch(info) -> None:
+            if self.uuid != uuid:
+                return
+            self._looking_glass_info = info
+            if (
+                not info.running
+                or not info.configured
+                or not looking_glass_path_writable(info)
+            ):
+                self._show_looking_glass_setup()
+                return
+            self.looking_glass.configure(
+                uuid,
+                self._snap.name if self._snap else "machine",
+                info,
+            )
+            # Looking Glass opens SPICE itself for input and clipboard. QEMU's
+            # SPICE server on these guests accepts one active client, so an
+            # in-app recovery connection left in the background repeatedly
+            # kicks LG off (and LG kicks it back) in a reconnect loop.
+            self.ivshmem.set_input_delegate(None)
+            self.ivshmem.close_connection()
+            self.vnc.close_connection()
+            self.spice.close_connection()
+            self.console_stack.setCurrentWidget(self.looking_glass)
+            if popout:
+                self.looking_glass.pop_out()
+            else:
+                self.looking_glass.open_embedded()
+
+        run_task(
+            lambda: svc_looking_glass_info(uuid),
+            done=launch,
+            failed=lambda message: self.console_hint.setText(
+                f"Looking Glass unavailable: {message}"
+            ),
         )
-        self.looking_glass.pop_out()
+
+    def _use_looking_glass_recovery(self) -> None:
+        """Show the emulated display that Windows secure desktops can use."""
+
+        fallback = self._input_client()
+        self.looking_glass.close_connection()
+        if fallback is None and self._vnc_target is not None:
+            fallback = self._open_display(self._vnc_target, show=True)
+        if fallback is None:
+            self.console_hint.setText("no recovery SPICE/VNC display is connected")
+            return
+        self._lg_waiting_for_login = False
+        self._lg_session_timer.stop()
+        self.console_stack.setCurrentWidget(fallback)
+        fallback.setFocus()
+        self.console_hint.setText(
+            "recovery display · sign in or dismiss UAC, then open Looking Glass"
+        )
 
     def _add_usb_menu(self, menu: QMenu) -> None:
         """Send a host USB device to the guest for as long as it is plugged in.
@@ -709,6 +761,9 @@ class ConsoleMixin:
         client.setFocus()
 
     def _close_console(self) -> None:
+        self._lg_waiting_for_login = False
+        self._lg_session_probe_pending = False
+        self._lg_session_timer.stop()
         self.looking_glass.close_connection()
         self.ivshmem.set_input_delegate(None)
         self.ivshmem.close_connection()
@@ -809,7 +864,7 @@ class ConsoleMixin:
         def apply(endpoints) -> None:
             if self.uuid != uuid or self.tabs.currentIndex() != self.TAB_CONSOLE:
                 return
-            relay, graphics, self._relay_config, lg_info = endpoints
+            relay, graphics, self._relay_config, lg_info, guest_session = endpoints
             self._looking_glass_info = lg_info
             self.looking_glass_popout.setVisible(
                 lg_info.running and lg_info.configured
@@ -818,13 +873,25 @@ class ConsoleMixin:
                 relay = None  # the mmap lives on the remote QEMU host
             display = pick_display(graphics, SPICE_AVAILABLE)
             local = not is_remote_uri(current_uri())
-            lg_ready = bool(
+            lg_transport_ready = bool(
                 local
                 and lg_info.running
                 and lg_info.configured
                 and looking_glass_path_writable(lg_info)
                 and find_looking_glass_client()
             )
+            # The IDD can stream only a black frame on Windows' secure
+            # pre-login desktop.  Keep the emulated display visible until a
+            # user signs in, then move to LG automatically.
+            recovery_login = bool(
+                lg_transport_ready and guest_session is False and display is not None
+            )
+            lg_ready = lg_transport_ready and not recovery_login
+            self._lg_waiting_for_login = recovery_login
+            if recovery_login:
+                self._lg_session_timer.start()
+            else:
+                self._lg_session_timer.stop()
             if display is None and relay is None and not lg_ready:
                 types = ", ".join(g.type for g in graphics) or "none"
                 self.console_hint.setText(
@@ -839,7 +906,7 @@ class ConsoleMixin:
                 self._vnc_ask_password()
                 return
             input_client = None
-            if display is not None:
+            if display is not None and (not lg_ready or relay is not None):
                 input_client = self._open_display(
                     display, show=not lg_ready and relay is None
                 )
@@ -859,15 +926,56 @@ class ConsoleMixin:
                     relay.control_path, uuid, relay.control_name
                 )
 
-        run_task(
-            lambda: (
+        def endpoints():
+            lg_info = svc_looking_glass_info(uuid)
+            guest_session = (
+                svc_guest_has_active_session(uuid)
+                if lg_info.running and lg_info.configured
+                else None
+            )
+            return (
                 svc_display_relay_info(uuid),
                 svc_graphics_info(uuid),
                 svc_display_relay_config(uuid),
-                svc_looking_glass_info(uuid),
-            ),
+                lg_info,
+                guest_session,
+            )
+
+        run_task(
+            endpoints,
             done=apply,
             failed=lambda m: self.console_hint.setText(f"console unavailable: {m}"),
+        )
+
+    def _retry_looking_glass_login(self) -> None:
+        """Move off the sign-in display as soon as the Windows user arrives."""
+
+        if (
+            not self._lg_waiting_for_login
+            or self._lg_session_probe_pending
+            or not self.uuid
+            or not self._snap
+            or self._snap.state != "running"
+        ):
+            return
+        uuid = self.uuid
+        self._lg_session_probe_pending = True
+
+        def checked(active: bool | None) -> None:
+            self._lg_session_probe_pending = False
+            if self.uuid != uuid or not self._lg_waiting_for_login:
+                return
+            if active:
+                self._lg_waiting_for_login = False
+                self._lg_session_timer.stop()
+                self._connect_console(forced=True)
+
+        run_task(
+            lambda: svc_guest_has_active_session(uuid),
+            done=checked,
+            failed=lambda _message: setattr(
+                self, "_lg_session_probe_pending", False
+            ),
         )
 
     def _open_display(self, display: GraphicsInfo, show: bool = True):
@@ -933,6 +1041,12 @@ class ConsoleMixin:
         """The line under an idle, connected console."""
         from ...console.grab import grab_on_click, release_combo_name
 
+        if self._lg_waiting_for_login:
+            return (
+                "Windows sign-in recovery · Looking Glass resumes "
+                "automatically after login"
+            )
+
         active = self._active_client()
         if active is self.ivshmem:
             rate = self.ivshmem.header.refresh_rate if self.ivshmem.header else 0
@@ -979,6 +1093,11 @@ class ConsoleMixin:
         source = self.sender()
         if source is self.looking_glass:
             self.console_hint.setText(state)
+            if state in (
+                "looking-glass: starting",
+                "looking-glass: resuming",
+            ) or state.startswith("Looking Glass connected"):
+                self.console_stack.setCurrentWidget(self.looking_glass)
             if state == "closed" or state.startswith("error:") or (
                 state.endswith("pop-out required on Wayland")
             ):

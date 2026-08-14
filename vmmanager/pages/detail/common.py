@@ -108,6 +108,7 @@ from ...libvirt_service import (
     svc_fix_looking_glass_access,
     svc_graphics_info,
     svc_guest_exec,
+    svc_guest_has_active_session,
     svc_guest_info,
     svc_install_looking_glass_idd,
     svc_looking_glass_guest_info,

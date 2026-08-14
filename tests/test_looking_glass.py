@@ -100,6 +100,7 @@ def test_profile_is_isolated_and_uses_live_spice_endpoint(tmp_path, monkeypatch)
     path = looking_glass.write_profile("uuid-one", "Builder VM", info)
     text = path.read_text()
     assert "size=1920x1080" in text
+    assert "setGuestRes=no" in text
     assert "shmDevice=/dev/shm/looking-glass-test" in text
     assert "port=5907" in text
     assert "input=yes" in text
@@ -158,7 +159,7 @@ def test_windows_display_switch_uses_an_interactive_one_shot_task(monkeypatch):
     message = guest.svc_set_looking_glass_primary("uuid", True)
     assert "only active" in message
     create = next(args for path, args in calls if "/Create" in args)
-    assert "/external" in create[create.index("/TR") + 1]
+    assert "/internal" in create[create.index("/TR") + 1]
     assert create[create.index("/RU") + 1] == "DESKTOP-TEST\\admin"
     assert any("/Run" in args for _path, args in calls)
     assert any("/Delete" in args for _path, args in calls)

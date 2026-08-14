@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 
 import libvirt
 
@@ -57,6 +58,53 @@ def svc_guest_info(uuid: str) -> dict:
         return out
 
     return _with_conn(go)
+
+
+def _active_session_from_users(reply: dict) -> bool | None:
+    """Interpret guest-get-users without mistaking an agent error for logout."""
+
+    users = reply.get("return")
+    return bool(users) if isinstance(users, list) else None
+
+
+def _active_session_from_query(text: str) -> bool | None:
+    """Interpret ``query user`` output from an English Windows guest."""
+
+    if not text or "USERNAME" not in text.upper():
+        return None
+    return any(re.search(r"\sActive(?:\s|$)", line, re.IGNORECASE) for line in text.splitlines()[1:])
+
+
+def svc_guest_has_active_session(uuid: str) -> bool | None:
+    """True when the guest agent reports a logged-in interactive user.
+
+    Looking Glass cannot capture Windows' secure pre-login desktop.  Unknown
+    is deliberately different from false so a missing/old agent does not
+    disable an otherwise working Looking Glass console.
+    """
+
+    # QEMU GA's guest-get-users is empty on some current Windows builds even
+    # while the console session is active.  Windows' own session query is the
+    # authoritative answer there.  Its odd exit status is ignored because it
+    # can return 1 alongside a perfectly valid active-session table.
+    try:
+        _rc, out, _err = svc_guest_exec_program(
+            uuid, r"C:\Windows\System32\query.exe", ["user"], timeout=15
+        )
+        queried = _active_session_from_query(out)
+        if queried is not None:
+            return queried
+    except Exception:
+        pass
+
+    def fallback(conn):
+        dom = conn.lookupByUUIDString(uuid)
+        try:
+            return _active_session_from_users(_agent_cmd(dom, "guest-get-users"))
+        except (libvirt.libvirtError, KeyError, TypeError, ValueError):
+            return None
+
+    return _with_conn(fallback)
 
 def svc_send_file(uuid: str, local_path: str, guest_path: str) -> str:
     import base64
@@ -268,7 +316,10 @@ def svc_set_looking_glass_primary(uuid: str, primary: bool = True) -> str:
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-CimInstance Win32_ComputerSystem).UserName",
+            "$p=Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" "
+            "| Select-Object -First 1; if($p){$o=Invoke-CimMethod "
+            "-InputObject $p -MethodName GetOwner; "
+            "Write-Output ($o.Domain+'\\'+$o.User)}",
         ],
         timeout=20,
     )
@@ -282,7 +333,10 @@ def svc_set_looking_glass_primary(uuid: str, primary: bool = True) -> str:
     schtasks = r"C:\Windows\System32\schtasks.exe"
     display_switch = r"C:\Windows\System32\DisplaySwitch.exe"
     task = "VMManagerLookingGlassDisplay"
-    mode = "/external" if primary else "/internal"
+    # Looking Glass IDD is Windows' internal/primary target in this topology;
+    # QXL is the external recovery target.  Selecting ``/external`` here leaves
+    # the host connected but stops the IDD from publishing frames.
+    mode = "/internal" if primary else "/external"
     create = [
         "/Create",
         "/TN",
@@ -357,21 +411,59 @@ def svc_set_looking_glass_refresh(uuid: str, refresh_hz: float) -> str:
         f"Looking Glass IDD set to {value} Hz; restart Windows to apply it"
     )
 
+_OPTICAL_FILESYSTEMS = frozenset({"iso9660", "udf", "cdfs", "cd9660"})
+
+
+def _is_optical_guest_fs(fs: dict) -> bool:
+    """Whether a guest-get-fsinfo entry is read-only optical media.
+
+    QEMU's guest agent reports mounted CDs/DVDs alongside writable disks.  A
+    full ISO is healthy by definition, so counting its zero free bytes as a
+    storage problem leaves every installer VM permanently warning.  The type
+    is normally enough; device names cover older agents that omit or
+    generalise it.
+    """
+
+    if str(fs.get("type", "")).strip().lower() in _OPTICAL_FILESYSTEMS:
+        return True
+    devices = [fs.get("name", "")]
+    devices.extend(
+        disk.get("dev", "")
+        for disk in (fs.get("disk") or [])
+        if isinstance(disk, dict)
+    )
+    for device in devices:
+        name = str(device).strip().lower().replace("\\", "/")
+        if "cdrom" in name:
+            return True
+        if re.search(r"/(?:sr|scd)\d+$", name):
+            return True
+        if name.endswith(("/cdrom", "/dvd")):
+            return True
+    return False
+
+
+def _fs_health_from_guest_info(info: list[dict]) -> list[tuple[str, float]]:
+    """Turn guest-get-fsinfo output into writable-volume usage readings."""
+
+    out = []
+    for fs in info:
+        total = fs.get("total-bytes", 0)
+        if not total or _is_optical_guest_fs(fs):
+            continue
+        pct = fs.get("used-bytes", 0) * 100.0 / total
+        out.append((fs.get("mountpoint", "?"), pct))
+    out.sort(key=lambda item: -item[1])
+    return out
+
+
 def svc_guest_fs_health(uuid: str) -> list[tuple[str, float]]:
-    """(mountpoint, used %) for real filesystems, worst first."""
+    """(mountpoint, used %) for writable filesystems, worst first."""
 
     def go(conn):
         dom = conn.lookupByUUIDString(uuid)
         info = _agent_cmd(dom, "guest-get-fsinfo")["return"]
-        out = []
-        for fs in info:
-            total = fs.get("total-bytes", 0)
-            if not total:
-                continue
-            pct = fs.get("used-bytes", 0) * 100.0 / total
-            out.append((fs.get("mountpoint", "?"), pct))
-        out.sort(key=lambda x: -x[1])
-        return out
+        return _fs_health_from_guest_info(info)
 
     return _with_conn(go)
 

@@ -14,10 +14,17 @@ import ctypes.util
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QProcess,
+    QProcessEnvironment,
+    QSettings,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QWindow
 from PySide6.QtWidgets import (
     QApplication,
@@ -87,7 +94,10 @@ def write_profile(
         "[win]",
         f"title={title_name} — Looking Glass",
         "size=1920x1080",
-        "setGuestRes=yes",
+        # A docked client can be only a few hundred pixels wide while the page
+        # is settling.  Asking Windows to adopt that transient size also makes
+        # the IDD persist it as ExtraMode, breaking the next full-size launch.
+        "setGuestRes=no",
         "keepAspect=yes",
         "noScreensaver=yes",
         "showFPS=yes",
@@ -274,7 +284,9 @@ class LookingGlassViewer(QWidget):
         self._x11: _X11Windows | None = None
         self._polls = 0
         self._last_output = ""
-        self._popout: subprocess.Popen | None = None
+        self._popout: QProcess | None = None
+        self._popout_output = ""
+        self._resume_after_popout = False
 
         self._stack = QStackedLayout(self)
         self._stack.setContentsMargins(0, 0, 0, 0)
@@ -319,7 +331,9 @@ class LookingGlassViewer(QWidget):
         self._info = info
 
     def open_embedded(self) -> None:
-        self.close_connection()
+        self._resume_after_popout = False
+        self._stop_popout()
+        self._stop_embedded()
         try:
             command = client_command(
                 self._uuid, self._vm_name, self._info, embedded=True
@@ -361,29 +375,76 @@ class LookingGlassViewer(QWidget):
         self.state_changed.emit("looking-glass: starting")
 
     def pop_out(self) -> None:
-        self.close_connection()
-        if self._popout is not None and self._popout.poll() is None:
+        if (
+            self._popout is not None
+            and self._popout.state() != QProcess.ProcessState.NotRunning
+        ):
             self._show("Looking Glass is already open in its own window")
             self.state_changed.emit("looking-glass: already popped out")
             return
+        self._stop_embedded()
         try:
             command = client_command(
                 self._uuid, self._vm_name, self._info, embedded=False
-            )
-            self._popout = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
             )
         except Exception as exc:
             self._show(str(exc))
             self.state_changed.emit(f"error: {exc}")
             return
+        proc = QProcess(self)
+        proc.setProgram(command[0])
+        proc.setArguments(command[1:])
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._read_popout_output)
+        proc.finished.connect(self._popout_finished)
+        proc.errorOccurred.connect(self._popout_error)
+        self._popout = proc
+        self._popout_output = ""
+        self._resume_after_popout = True
+        proc.start()
         self._show("Looking Glass is open in its own window")
         self.state_changed.emit("looking-glass: popped out")
+
+    def _read_popout_output(self) -> None:
+        if self._popout is None:
+            return
+        text = bytes(self._popout.readAllStandardOutput()).decode(
+            "utf-8", "replace"
+        )
+        if text:
+            self._popout_output = (self._popout_output + text)[-8000:]
+
+    def _popout_error(self, _error) -> None:
+        proc = self._popout
+        if proc is None:
+            return
+        message = proc.errorString() or "Looking Glass failed to start"
+        self._show(message)
+        self.state_changed.emit(f"error: {message}")
+
+    def _popout_finished(self, code: int, _status) -> None:
+        proc = self._popout
+        if proc is None:
+            return
+        self._read_popout_output()
+        self._popout = None
+        proc.deleteLater()
+        resume = self._resume_after_popout
+        self._resume_after_popout = False
+        if code:
+            detail = self._popout_output.strip().splitlines()[-1:] or [
+                f"client exited with status {code}"
+            ]
+            self._show(f"Looking Glass stopped: {detail[0]}")
+            self.state_changed.emit(f"error: Looking Glass exited ({code})")
+            return
+        if resume and self.can_embed and self.isVisible():
+            self._show("Looking Glass closed; returning to the docked view…")
+            self.state_changed.emit("looking-glass: resuming")
+            QTimer.singleShot(0, self.open_embedded)
+            return
+        self._show("Looking Glass closed")
+        self.state_changed.emit("closed")
 
     def _read_output(self) -> None:
         if self._proc is None:
@@ -407,8 +468,11 @@ class LookingGlassViewer(QWidget):
                 return
             self._container = QWidget.createWindowContainer(self._foreign, self)
             self._container.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self._container.installEventFilter(self)
             self._stack.addWidget(self._container)
             self._stack.setCurrentWidget(self._container)
+            self._container.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._foreign.requestActivate()
             self.state_changed.emit(
                 "Looking Glass connected · click to capture · "
                 "Scroll Lock opens its release menu"
@@ -440,7 +504,16 @@ class LookingGlassViewer(QWidget):
         self._status.setText(text)
         self._stack.setCurrentWidget(self._landing)
 
-    def close_connection(self) -> None:
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._container and event.type() in (
+            QEvent.Type.FocusIn,
+            QEvent.Type.MouseButtonPress,
+        ):
+            if self._foreign is not None:
+                self._foreign.requestActivate()
+        return super().eventFilter(watched, event)
+
+    def _stop_embedded(self) -> None:
         self._embed_timer.stop()
         if self._x11 is not None:
             self._x11.close()
@@ -463,3 +536,20 @@ class LookingGlassViewer(QWidget):
             self._container = None
         self._foreign = None
         self._stack.setCurrentWidget(self._landing)
+
+    def _stop_popout(self) -> None:
+        proc, self._popout = self._popout, None
+        self._resume_after_popout = False
+        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+            proc.blockSignals(True)
+            proc.terminate()
+            if not proc.waitForFinished(500):
+                proc.kill()
+                proc.waitForFinished(500)
+        if proc is not None:
+            proc.deleteLater()
+
+    def close_connection(self) -> None:
+        self._resume_after_popout = False
+        self._stop_popout()
+        self._stop_embedded()

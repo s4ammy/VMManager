@@ -361,11 +361,11 @@ class MachinesPage(QWidget):
 
             def apply(fs_list, u=uuid) -> None:
                 card = self._cards.get(u)
-                if card is None or not fs_list:
+                if card is None:
                     return
-                worst = fs_list[0]
+                worst = fs_list[0] if fs_list else None
                 card.set_health(worst)
-                if worst[1] >= 90:
+                if worst is not None and worst[1] >= 90:
                     self.health_updated.emit(u, worst[0], worst[1])
 
             run_task(lambda u=uuid: svc_guest_fs_health(u), done=apply,

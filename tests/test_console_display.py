@@ -317,6 +317,108 @@ def test_console_keeps_normal_display_as_input_behind_relay(qapp, monkeypatch):
     assert page.console_stack.currentWidget() is page.ivshmem
 
 
+def test_looking_glass_uses_recovery_display_before_windows_login(
+    qapp, monkeypatch
+):
+    from vmmanager.core.models import LookingGlassInfo
+    from vmmanager.pages.detail import DetailPage
+    import vmmanager.pages.detail.console as console_module
+
+    page = DetailPage()
+    page.uuid = "lg-vm"
+    page._snap = type("Snap", (), {"state": "running", "name": "windows"})()
+    display = _gfx("spice", 5901)
+    info = LookingGlassInfo(
+        configured=True,
+        running=True,
+        path="/dev/shm/looking-glass-lg-vm",
+        spice_port=5901,
+        spice_channel=True,
+    )
+
+    monkeypatch.setattr(console_module, "svc_display_relay_info", lambda _u: None)
+    monkeypatch.setattr(console_module, "svc_display_relay_config", lambda _u: None)
+    monkeypatch.setattr(console_module, "svc_graphics_info", lambda _u: [display])
+    monkeypatch.setattr(console_module, "svc_looking_glass_info", lambda _u: info)
+    monkeypatch.setattr(
+        console_module, "svc_guest_has_active_session", lambda _u: False
+    )
+    monkeypatch.setattr(console_module, "looking_glass_path_writable", lambda _i: True)
+    monkeypatch.setattr(console_module, "find_looking_glass_client", lambda: "/lg")
+    monkeypatch.setattr(
+        console_module, "run_task", lambda fn, done, failed: done(fn())
+    )
+    opened = []
+
+    def open_display(found, show=True):
+        opened.append((found, show))
+        if show:
+            page.console_stack.setCurrentWidget(page.spice)
+        return page.spice
+
+    monkeypatch.setattr(page, "_open_display", open_display)
+    monkeypatch.setattr(
+        page.looking_glass,
+        "open_embedded",
+        lambda: pytest.fail("secure desktop must not open Looking Glass"),
+    )
+    page.tabs.setCurrentIndex(page.TAB_CONSOLE)
+
+    assert opened == [(display, True)]
+    assert page.console_stack.currentWidget() is page.spice
+    assert page._lg_waiting_for_login
+    assert page._lg_session_timer.isActive()
+    assert "resumes automatically" in page._connected_hint()
+    page.shutdown()
+
+
+def test_looking_glass_does_not_compete_with_a_background_spice_client(
+    qapp, monkeypatch
+):
+    from vmmanager.core.models import LookingGlassInfo
+    from vmmanager.pages.detail import DetailPage
+    import vmmanager.pages.detail.console as console_module
+
+    page = DetailPage()
+    page.uuid = "lg-vm"
+    page._snap = type(
+        "Snap", (), {"state": "running", "name": "windows", "os_key": "windows"}
+    )()
+    display = _gfx("spice", 5901)
+    info = LookingGlassInfo(
+        configured=True,
+        running=True,
+        path="/dev/shm/looking-glass-lg-vm",
+        spice_port=5901,
+        spice_channel=True,
+    )
+    monkeypatch.setattr(console_module, "svc_display_relay_info", lambda _u: None)
+    monkeypatch.setattr(console_module, "svc_display_relay_config", lambda _u: None)
+    monkeypatch.setattr(console_module, "svc_graphics_info", lambda _u: [display])
+    monkeypatch.setattr(console_module, "svc_looking_glass_info", lambda _u: info)
+    monkeypatch.setattr(
+        console_module, "svc_guest_has_active_session", lambda _u: True
+    )
+    monkeypatch.setattr(console_module, "looking_glass_path_writable", lambda _i: True)
+    monkeypatch.setattr(console_module, "find_looking_glass_client", lambda: "/lg")
+    monkeypatch.setattr(
+        console_module, "run_task", lambda fn, done, failed: done(fn())
+    )
+    opened = []
+    embedded = []
+    monkeypatch.setattr(
+        page, "_open_display", lambda found, show=True: opened.append((found, show))
+    )
+    monkeypatch.setattr(page.looking_glass, "open_embedded", lambda: embedded.append(True))
+
+    page.tabs.setCurrentIndex(page.TAB_CONSOLE)
+
+    assert embedded == [True]
+    assert opened == [], "LG must own the VM's only SPICE client session"
+    assert page.console_stack.currentWidget() is page.looking_glass
+    page.shutdown()
+
+
 def test_a_display_with_no_port_is_not_connectable():
     from vmmanager.pages.detail.console import pick_display
 
