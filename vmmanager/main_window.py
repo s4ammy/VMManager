@@ -239,8 +239,12 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _quit_for_real(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
         self._really_quit = True
-        self.close()
+        # Closing an already hidden window does not emit lastWindowClosed.
+        if self.close():
+            QApplication.instance().quit()
         QShortcut(
             QKeySequence("Escape"),
             self,
@@ -1389,6 +1393,10 @@ class MainWindow(QMainWindow):
             self.hide()
             event.ignore()
             return
+        self._schedule_timer.stop()
+        self._usb_timer.stop()
+        if self.tray is not None:
+            self.tray.hide()
         for window in list(self._windows.values()):
             window.close()
         self.detail.shutdown()
